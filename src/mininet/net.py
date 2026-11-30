@@ -34,24 +34,31 @@ def start_authz_server(authz_server):
     print(f"*** Authorization server started, logged in logs folder")
     
     
-def start_ssi_user(ue, c_bbu_ip, ue_id=0, verifier_port=None):
+def start_ssi_user(ue, c_bbu_ip, ue_id=0, verifier_port=None, ram_monitor=True):
+    """UE ue_id presents its own credential (inputs/ues/ue_<ue_id>.json, see init_json.py)."""
     verifier_port = verifier_port or VERIFIER_PORT
+    extra = "" if ram_monitor else " --no_ram_monitor"
     cmd = (f'{SSI_INTERPRETER_PATH} {SSI_USER_PATH} --verifier_ip {c_bbu_ip} --verifier_port {verifier_port} '
-           f'--input_folder {SSI_INPUT_FOLDER} --ue_id {ue_id} &')
+           f'--input_folder {SSI_INPUT_FOLDER} --ue_id {ue_id}{extra} &')
     ue.cmd(cmd)
     print(f"*** SSI user started, logged in logs folder")
 
 
 
-def start_ssi_verifier(c_bbu, verifier_port=None):
+def start_ssi_verifier(c_bbu, verifier_port=None, workers=1):
     verifier_port = verifier_port or VERIFIER_PORT
     cmd = (f'{SSI_INTERPRETER_PATH} {SSI_VERIFIER_PATH} --verifier_port {verifier_port} --input_folder '
-           f'{SSI_INPUT_FOLDER} --authz_server_ip {AUTHZ_SERVER_IP} --authz_server_port {AUTHZ_SERVER_PORT} &')
+           f'{SSI_INPUT_FOLDER} --authz_server_ip {AUTHZ_SERVER_IP} --authz_server_port {AUTHZ_SERVER_PORT} '
+           f'--workers {workers} &')
     c_bbu.cmd(cmd)
     print(f"*** SSI verifier started on port {verifier_port}, logged in logs folder")
 
 
 def create_cloud_ran():
+    # module-level registries are reused across runs (e.g. net_scalability.py
+    # sweeps M up and down): clear them so no stale host from a previous,
+    # larger topology is linked into this one
+    ues.clear(); bbupool.clear(); switches.clear()
     net = Mininet(controller=RemoteController, link=TCLink, switch=OVSSwitch)
 
     print("*** Adding Remote Ryu Controller")

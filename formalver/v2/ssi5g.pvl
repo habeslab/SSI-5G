@@ -1,0 +1,131 @@
+(* SSI-5G, revised model (v2): UE <-> Network SSI Verifier exchange of Fig. 4
+   and Verifier -> Authorization Server (AS) JWT, as implemented in
+   src/ssi/{ue_client,verifier,authz_server}.py.
+
+   Abstractions (stated in the paper):
+   - per-message key wrapping is abstracted as in the submitted model: the
+     key protecting message i is F(iv_i, pt2key(DH)), i.e. the fresh
+     symmetric key k_i that the implementation wraps under the DH-derived
+     key is collapsed into the derived key itself (justified in the text);
+   - the consortium's threshold signature is modelled as one signing key skI:
+     FROST(Ed25519) signatures are verified as single Ed25519 signatures and
+     are unforgeable as long as fewer than t issuers are corrupted, which is
+     the stated assumption (threshold issuance itself is outside the model);
+   - the replay cache of the AS (one use per jti) is not modelled, so AS
+     properties are stated non-injectively; replay is covered by tests.
+
+   Faithful to the implementation:
+   - ephemeral X25519 public keys travel in clear; m1 is protected under
+     DH(UE ephemeral, Verifier static key), m2..m6 under DH(ephemeral,
+     ephemeral); every later message must reuse the same ephemeral keys;
+   - m1 announces the holder key; the UE's ephemeral key (DIDDoc) is signed
+     with it; the VC payload binds ATTR to the holder key (vcpay);
+   - the verifier accepts only if the VC is signed by the issuer key, its
+     holder key equals the key that signed DIDDoc and the VP, and the VP
+     carries the session nonce nc and the requested slice;
+   - the JWT signed by the verifier carries the VP; the AS re-verifies it. *)
+
+free c: channel.
+free cVA: channel [private].   (* mutually authenticated TLS between Verifier and AS *)
+
+type scalar.
+type point.
+type key.
+type nonce.
+type skey.
+type pkey.
+
+set preciseActions = true.
+
+const tag_m1, tag_m2, tag_m3, tag_m4, tag_m5, tag_m6: bitstring [data].
+free NAMES: bitstring.          (* attribute names requested in m4 (public) *)
+
+const G: point.
+fun mul(scalar, point): point.
+equation forall x: scalar, y: scalar; mul(x, mul(y, G)) = mul(y, mul(x, G)).
+
+fun pt2key(point): key.
+fun F(nonce, key): key.         (* key-wrapping abstraction, unchanged *)
+
+fun senc(bitstring, key): bitstring.
+reduc forall m: bitstring, k: key; sdec(senc(m, k), k) = m.
+
+fun pk(skey): pkey.
+fun sign(bitstring, skey): bitstring.
+reduc forall m: bitstring, k: skey; check(m, sign(m, k), pk(k)) = true.
+reduc forall m: bitstring, k: skey; getmess(sign(m, k)) = m.
+
+fun DIDDoc(point): bitstring [data].
+fun vcpay(bitstring, pkey): bitstring [data].     (* ATTR, including holderKey *)
+
+event UserSendsVP(pkey, bitstring, bitstring, nonce).        (* holder, ATTR, slice, nc *)
+event VerifierAccepts(pkey, bitstring, bitstring, nonce).
+event VerifierSendsToken(pkey, nonce, bitstring).            (* holder, th1, token *)
+event UserReceivesToken(pkey, nonce, bitstring).
+event ASGrants(pkey, bitstring, bitstring, nonce).
+event Corrupt(pkey).
+
+let User(skU: skey, attrs: bitstring, VC: bitstring, vG: point, pkV: pkey) =
+  let pkU = pk(skU) in
+  in(c, uri: bitstring);                       (* requested slice: chosen by the environment *)
+  new su: scalar; new th1: nonce;
+  new iv0: nonce; new iv2: nonce; new iv4: nonce;
+  let suG = mul(su, G) in
+  in(c, th0: nonce);
+  out(c, (suG, senc((tag_m1, th0, th1, pkU, sign(DIDDoc(suG), skU)), F(iv0, pt2key(mul(su, vG)))), iv0));
+  in(c, (svG: point, e2: bitstring, iv1: nonce));
+  let (=tag_m2, =th1, s2: bitstring) = sdec(e2, F(iv1, pt2key(mul(su, svG)))) in
+  if check(DIDDoc(svG), s2, pkV) = true then
+  out(c, (suG, senc((tag_m3, uri), F(iv2, pt2key(mul(su, svG)))), iv2));
+  in(c, (=svG, e4: bitstring, iv3: nonce));
+  let (=tag_m4, names: bitstring, =uri, nc: nonce) = sdec(e4, F(iv3, pt2key(mul(su, svG)))) in
+  let VP = ((names, uri, nc), VC) in
+  event UserSendsVP(pkU, attrs, uri, nc);
+  out(c, (suG, senc((tag_m5, VP, sign(VP, skU)), F(iv4, pt2key(mul(su, svG)))), iv4));
+  in(c, (=svG, e6: bitstring, iv5: nonce));
+  let (=tag_m6, tok: bitstring) = sdec(e6, F(iv5, pt2key(mul(su, svG)))) in
+  event UserReceivesToken(pkU, th1, tok).
+
+let Verifier(v: scalar, skV: skey, pkI: pkey) =
+  new th0: nonce; new nc: nonce; new sv: scalar;
+  new iv1: nonce; new iv3: nonce; new iv5: nonce;
+  let svG = mul(sv, G) in
+  out(c, th0);
+  in(c, (suG: point, e1: bitstring, iv0: nonce));
+  let (=tag_m1, =th0, th1: nonce, pkH: pkey, s1: bitstring) = sdec(e1, F(iv0, pt2key(mul(v, suG)))) in
+  if check(DIDDoc(suG), s1, pkH) = true then
+  out(c, (svG, senc((tag_m2, th1, sign(DIDDoc(svG), skV)), F(iv1, pt2key(mul(sv, suG)))), iv1));
+  in(c, (=suG, e3: bitstring, iv2: nonce));
+  let (=tag_m3, uri: bitstring) = sdec(e3, F(iv2, pt2key(mul(sv, suG)))) in
+  out(c, (svG, senc((tag_m4, NAMES, uri, nc), F(iv3, pt2key(mul(sv, suG)))), iv3));
+  in(c, (=suG, e5: bitstring, iv4: nonce));
+  let (=tag_m5, VP: bitstring, sVP: bitstring) = sdec(e5, F(iv4, pt2key(mul(sv, suG)))) in
+  let ((=NAMES, =uri, =nc), VC: bitstring) = VP in
+  let (vp: bitstring, sVC: bitstring) = VC in
+  let vcpay(attrs: bitstring, =pkH) = vp in               (* credential-to-holder binding *)
+  if check(vp, sVC, pkI) = true then
+  if check(VP, sVP, pkH) = true then
+  event VerifierAccepts(pkH, attrs, uri, nc);
+  let token = sign((pkH, attrs, uri, nc, VP, sVP), skV) in   (* JWT: sub, claims, jti, vp *)
+  event VerifierSendsToken(pkH, th1, token);
+  out(c, (svG, senc((tag_m6, token), F(iv5, pt2key(mul(sv, suG)))), iv5));
+  out(cVA, token).
+
+(* AS as implemented: JWT signature + independent re-verification of the VP *)
+let AS(ch: channel, pkV: pkey, pkI: pkey) =
+  in(ch, token: bitstring);
+  let (pkH: pkey, attrs: bitstring, uri: bitstring, nc: nonce, VP: bitstring, sVP: bitstring) = getmess(token) in
+  if check((pkH, attrs, uri, nc, VP, sVP), token, pkV) = true then
+  let ((=NAMES, =uri, =nc), VC: bitstring) = VP in          (* VP made for this slice, nonce = jti *)
+  let (vp: bitstring, sVC: bitstring) = VC in
+  let vcpay(=attrs, =pkH) = vp in
+  if check(vp, sVC, pkI) = true then
+  if check(VP, sVP, pkH) = true then
+  event ASGrants(pkH, attrs, uri, nc).
+
+(* Ablation: AS trusting the verifier's JWT without re-verification *)
+let ASNoReverify(ch: channel, pkV: pkey) =
+  in(ch, token: bitstring);
+  let (pkH: pkey, attrs: bitstring, uri: bitstring, nc: nonce, VP: bitstring, sVP: bitstring) = getmess(token) in
+  if check((pkH, attrs, uri, nc, VP, sVP), token, pkV) = true then
+  event ASGrants(pkH, attrs, uri, nc).

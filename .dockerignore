@@ -5,3 +5,7 @@ venv/
 **/logs/
 src/tss/node
 src/tss/node_multisig
+src/tss/frost-node/target/
+runs/
+stale_root_artifacts/
+src/tss/issued*/

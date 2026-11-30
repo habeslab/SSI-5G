@@ -1,0 +1,41 @@
+(* P1 - main scenario: honest Verifier and AS; unboundedly many honest
+   holders, plus unboundedly many corrupted holders whose keys and
+   credentials are given to the attacker; in phase 1 every long-term key
+   (holders' skH, verifier's skV and static X25519 scalar v) is leaked.
+   Run: proverif -lib ssi5g p1_main.pv *)
+
+(* Q1 secrecy of the attributes of honest holders (during the run, and after
+   all long-term keys are leaked: forward secrecy) *)
+query attacker(new attrsH).
+query attacker(new attrsH) phase 1.
+
+(* Q2 holder -> verifier authentication (injective), with corrupted holders in the system:
+   the verifier accepts holder x's credential only if x really presented it in this session *)
+query x: pkey, a: bitstring, u: bitstring, n: nonce;
+  inj-event(VerifierAccepts(x, a, u, n)) ==> inj-event(UserSendsVP(x, a, u, n)) || event(Corrupt(x)).
+
+(* Q3 verifier -> holder authentication (injective) *)
+query x: pkey, n: nonce, t: bitstring;
+  inj-event(UserReceivesToken(x, n, t)) ==> inj-event(VerifierSendsToken(x, n, t)).
+
+(* Q4 AS grant -> the holder presented that credential for that slice and nonce *)
+query x: pkey, a: bitstring, u: bitstring, n: nonce;
+  event(ASGrants(x, a, u, n)) ==> event(UserSendsVP(x, a, u, n)) || event(Corrupt(x)).
+
+process
+  new skI: skey; new skV: skey; new v: scalar;
+  let pkI = pk(skI) in let pkV = pk(skV) in let vG = mul(v, G) in
+  out(c, (pkI, pkV, vG));
+  (
+    (! new skH: skey; new attrsH: bitstring;
+       let pay = vcpay(attrsH, pk(skH)) in
+       out(c, pk(skH));
+       ((! User(skH, attrsH, (pay, sign(pay, skI)), vG, pkV)) | (phase 1; out(c, skH))))
+  | (! new skC: skey; new attrsC: bitstring;
+       let payC = vcpay(attrsC, pk(skC)) in
+       event Corrupt(pk(skC));
+       out(c, (skC, attrsC, (payC, sign(payC, skI)))))
+  | (! Verifier(v, skV, pkI))
+  | (! AS(cVA, pkV, pkI))
+  | (phase 1; out(c, (skV, v)))
+  )

@@ -34,3 +34,11 @@ src/tss/node_testbed
 *.pdf
 *.cls
 *.bib
+# Root-owned outputs of earlier Docker runs, moved aside
+stale_root_artifacts/
+# Rust build output
+src/tss/frost-node/target/
+# Issued credentials (generated)
+src/tss/issued*/
+# Experiment working directories
+runs/

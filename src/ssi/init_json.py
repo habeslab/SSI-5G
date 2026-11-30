@@ -96,61 +96,61 @@ def create_network_resources():
 
 
 def main():
-    print("Generating user and verifier inputs...")
+    """Builds the SSI/authz inputs from the consortium output (../tss/issued):
+    inputs/verifier_input.json, inputs/authz_server_input.json,
+    inputs/status_list.json (consortium-signed), inputs/ues/ue_<i>.json
+    (one wallet per enrolled UE) and inputs/user_input.json (= UE 0)."""
+    import argparse
+    import glob
+    import re
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--issued_dir", default="../tss/issued")
+    parser.add_argument("--out_dir", default="./inputs")
+    parser.add_argument("--resources", default=None,
+                        help="JSON file with the AS slice table {siteId: {sliceId: {plmnId, maxPing, ...}}} "
+                             "(default: the built-in example table)")
+    a = parser.parse_args()
 
-    # Generate user and verifier private and public keys for ECDH (X25519)
-    keys = generate_params(n_x25519_keys=2)
-    user_ECDH_privkey, user_ECDH_pubkey = keys["x25519_privkeys"][0], keys["x25519_pubkeys"][0]
-    verifier_ECDH_privkey, verifier_ECDH_pubkey = keys["x25519_privkeys"][1], keys["x25519_pubkeys"][1]
+    with open(os.path.join(a.issued_dir, "issuer_output.json"), "r", encoding="utf-8") as f:
+        issuer_output = json.load(f)
 
-    # Generate user, verifier and issuer private and public keys for signing (ED25519)
-    keys = generate_params(n_ed25519_keys=3)
-    user_sign_privkey, user_sign_pubkey = keys["ed25519_privkeys"][0], keys["ed25519_pubkeys"][0]
-    verifier_sign_privkey, verifier_sign_pubkey = keys["ed25519_privkeys"][1], keys["ed25519_pubkeys"][1]
-    issuer_sign_privkey, issuer_sign_pubkey = keys["ed25519_privkeys"][2], keys["ed25519_pubkeys"][2]
-
-    # Load issuer output from json
-    with open("../tss/issuer_output.json", "r", encoding="utf-8") as file:
-        issuer_output = json.load(file)
-
-    issuer_output["verifiable_cred"]["attr"] = from_B64_to_json(issuer_output["verifiable_cred"]["attr"])
-
-    user_input = {
-        "ECDH_privkey": from_bytes_to_B64(from_privkey_to_bytes(user_ECDH_privkey)),
-        "sign_privkey": from_bytes_to_B64(from_privkey_to_bytes(user_sign_privkey)),
-        "sign_pubkey": from_pubkey_to_B64(user_sign_pubkey),
-        "ECDH_verifier_pubkey": from_bytes_to_B64(from_pubkey_to_bytes(verifier_ECDH_pubkey)),
-        "sign_verifier_pubkey": from_bytes_to_B64(from_pubkey_to_bytes(verifier_sign_pubkey)),
-        "verifiable_cred": issuer_output["verifiable_cred"]
-    }
+    keys = generate_params(n_x25519_keys=1, n_ed25519_keys=1)
+    verifier_x_priv, verifier_x_pub = keys["x25519_privkeys"][0], keys["x25519_pubkeys"][0]
+    verifier_sign_priv, verifier_sign_pub = keys["ed25519_privkeys"][0], keys["ed25519_pubkeys"][0]
 
     verifier_input = {
-        "ECDH_privkey": from_bytes_to_B64(from_privkey_to_bytes(verifier_ECDH_privkey)),
-        "sign_privkey": from_bytes_to_B64(from_privkey_to_bytes(verifier_sign_privkey)),
-        "sign_pubkey": from_pubkey_to_B64(verifier_sign_pubkey),
-        "ECDH_user_pubkey": from_bytes_to_B64(from_pubkey_to_bytes(user_ECDH_pubkey)),
-        "sign_user_pubkey": from_bytes_to_B64(from_pubkey_to_bytes(user_sign_pubkey)),
-        "sign_issuer_pubkey": issuer_output["sign_issuer_pubkey"],
+        "ECDH_privkey": from_bytes_to_B64(from_privkey_to_bytes(verifier_x_priv)),
+        "sign_privkey": from_bytes_to_B64(from_privkey_to_bytes(verifier_sign_priv)),
+        "sign_pubkey": from_pubkey_to_B64(verifier_sign_pub),
+        "sign_issuer_pubkey": issuer_output["group_key"],
     }
-
     authz_server_input = {
-        "sign_verifier_pubkey": from_bytes_to_B64(from_pubkey_to_bytes(verifier_sign_pubkey)),
-        "network_resources": create_network_resources()
+        "sign_verifier_pubkey": from_pubkey_to_B64(verifier_sign_pub),
+        "sign_issuer_pubkey": issuer_output["group_key"],
+        "network_resources": (json.load(open(a.resources)) if a.resources else create_network_resources()),
     }
+    os.makedirs(os.path.join(a.out_dir, "ues"), exist_ok=True)
+    for old in glob.glob(os.path.join(a.out_dir, "ues", "ue_*.json")):
+        os.remove(old)
+    for path, obj in [("verifier_input.json", verifier_input), ("authz_server_input.json", authz_server_input),
+                      ("status_list.json", issuer_output["status_list"])]:
+        with open(os.path.join(a.out_dir, path), "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=4)
 
-    os.makedirs("./inputs", exist_ok=True)
-
-    print("User input saved in ./inputs/user_input.json")
-    with open("./inputs/user_input.json", "w", encoding="utf-8") as file:
-        json.dump(user_input, file, ensure_ascii=False, indent=4)
-
-    print("Verifier input saved in ./inputs/verifier_input.json")
-    with open("./inputs/verifier_input.json", "w", encoding="utf-8") as file:
-        json.dump(verifier_input, file, ensure_ascii=False, indent=4)
-
-    print("Authorization server input saved in ./inputs/authz_server_input.json")
-    with open("./inputs/authz_server_input.json", "w", encoding="utf-8") as file:
-        json.dump(authz_server_input, file, ensure_ascii=False, indent=4)
+    wallets = sorted(glob.glob(os.path.join(a.issued_dir, "ues", "ue_*.json")),
+                     key=lambda p: int(re.findall(r"ue_(\d+)", p)[0]))
+    for path in wallets:
+        with open(path, "r", encoding="utf-8") as f:
+            wallet = json.load(f)
+        wallet["ECDH_verifier_pubkey"] = from_pubkey_to_B64(verifier_x_pub)
+        wallet["sign_verifier_pubkey"] = from_pubkey_to_B64(verifier_sign_pub)
+        name = os.path.basename(path)
+        with open(os.path.join(a.out_dir, "ues", name), "w", encoding="utf-8") as f:
+            json.dump(wallet, f, ensure_ascii=False, indent=4)
+        if name == "ue_0.json":
+            with open(os.path.join(a.out_dir, "user_input.json"), "w", encoding="utf-8") as f:
+                json.dump(wallet, f, ensure_ascii=False, indent=4)
+    print(f"Inputs for {len(wallets)} UE(s), verifier and AS written to {a.out_dir}")
 
 
 if __name__ == '__main__':

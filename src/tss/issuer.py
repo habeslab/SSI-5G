@@ -1,184 +1,129 @@
 #!/usr/bin/env python3
-import subprocess
-import time
-import json
-import requests
-import signal
-import os
-import csv
+"""Single-host issuer consortium driver.
+
+Launches N frost-node processes on localhost, runs the DKG, enrolls
+--n_ues UEs (each with its own holder key and subscriber record), issues
+the consortium-signed status list, and writes:
+
+  issued/issuer_output.json      group key + signed status list
+  issued/ues/ue_<i>.json         holder key + VC of UE i (wallet content)
+  logs/issuance_results.csv      one row per issuance (layers b and c)
+  logs/issuance_nodes.csv        one row per node (DKG time, bytes, RSS)
+
+--mode single runs the single-issuer Ed25519 baseline behind the very
+same HTTP service, validation and client path (n is forced to 1).
+
+Use --reps to repeat the issuance of UE 0's credential several times
+(steady-state signing cost), separately from the one-off DKG.
+"""
 import argparse
+import csv
+import json
+import os
+import time
+
 from dotenv import load_dotenv
-from vc_message import build_message_b64
 
-
-parser = argparse.ArgumentParser(description="Script for VC issue")
-parser.add_argument("--n_signers", type=int, required=True,
-                        help="Num of signers")
-args = parser.parse_args()
-
-
-# ===============================
-# Configurazione
-# ===============================
+import consortium as C
+from vc_message import build_subscribers, new_holder_key, raw_private, b64, subscriber_id
 
 load_dotenv()
-N = args.n_signers
-BASE = int(os.getenv("ISSUER_BASE_PORT"))
-TH = int(N) - 1
+p = argparse.ArgumentParser(description="Threshold VC issuance (single host)")
+p.add_argument("--n_signers", type=int, required=True, help="number of issuers N")
+p.add_argument("--min_signers", type=int, default=None, help="threshold t (default: N)")
+p.add_argument("--mode", choices=["threshold", "single"], default="threshold")
+p.add_argument("--n_ues", type=int, default=1, help="number of UE credentials to issue")
+p.add_argument("--reps", type=int, default=1, help="extra timed issuances for UE 0 (steady state)")
+p.add_argument("--revoked", type=str, default="", help="comma-separated revoked credential indices")
+p.add_argument("--status_list_size", type=int, default=1024)
+p.add_argument("--out_dir", type=str, default="./issued")
+p.add_argument("--results", type=str, default="./logs/issuance_results.csv")
+p.add_argument("--nodes_results", type=str, default="./logs/issuance_nodes.csv")
+p.add_argument("--tag", type=str, default="", help="free-form label stored in the CSVs")
+args = p.parse_args()
 
-NODE_BINARY = "./node"
-CMD_PATH = "./main.go"
-
-SIGNERS = list(range(1, TH + 2))  # primi TH+1 nodi
-
-MESSAGE_B64 = build_message_b64()
-
-
-def save_results_csv(n_signers, time_value):
-    filename = f"./logs/N{N}/results.csv"
-    file_exists = os.path.isfile(filename)
-
-    with open(filename, mode="a", newline="") as f:
-        writer = csv.writer(f)
-
-        if not file_exists:
-            writer.writerow(["n_signers", "time"])
-        writer.writerow([n_signers, time_value])
+N = 1 if args.mode == "single" else args.n_signers
+T = 1 if args.mode == "single" else (args.min_signers or N)
+BASE = int(os.getenv("ISSUER_BASE_PORT", "8000"))
+revoked = [int(x) for x in args.revoked.split(",") if x.strip()]
 
 
-
-# ===============================
-# 1) Build
-# ===============================
-if not os.path.exists(NODE_BINARY):
-    print("Building Go node binary...")
-    subprocess.run(["go", "build", "-o", NODE_BINARY, CMD_PATH], check=True)
-    print("Build completed.\n")
-else:
-    print(f"Binary '{NODE_BINARY}' already exists\n")
-
-# ===============================
-# 2) Launch nodes in background
-# ===============================
-processes = []
-
-# Begin time measurement
-start = time.perf_counter()
-
-for i in range(1, N + 1):
-    port = BASE + i - 1
-    print(f"Starting node {i} on port {port}")
-
-    proc = subprocess.Popen(
-        [NODE_BINARY, "--id", str(i), "--n", str(N), "--base-port", str(BASE), "--threshold", str(TH)],
-        stderr=subprocess.STDOUT
-    )
-    processes.append(proc)
-    time.sleep(0.1)
+def append_csv(path, row):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    new = not os.path.isfile(path)
+    with open(path, "a", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(row))
+        if new:
+            w.writeheader()
+        w.writerow(row)
 
 
-# Start psrecord to monitor all nodes
-psrecord_procs = []
-os.makedirs(f"./logs/N{N}", exist_ok=True)
-for i, proc in enumerate(processes, start=1):
-    log_file = f"./logs/N{N}/node_{i}_usage.log"
-    plot_file = f"./logs/N{N}/node_{i}_usage.png"
-    ps = subprocess.Popen([
-        "psrecord",
-        str(proc.pid),
-        "--interval", "0.5",        # campionamento ogni 0.5s
-        "--log", log_file,
-        "--plot", plot_file
-    ])
-    psrecord_procs.append(ps)
+def issuance_row(kind, ue, rep, code, resp, e2e_ms):
+    t = resp.get("timings_ms", {})
+    return {"tag": args.tag, "mode": args.mode, "n": N, "t": T, "kind": kind, "ue": ue, "rep": rep, "http": code,
+            "attempts": resp.get("attempts"), "e2e_ms": round(e2e_ms, 4),
+            "node_total_ms": t.get("total"), "commit_ms": t.get("commit"), "share_ms": t.get("share"),
+            "aggregate_ms": t.get("aggregate"), "sign_ms": t.get("sign"), "validate_ms": t.get("validate")}
 
-#time.sleep(2)
 
-# ===============================
-# Helper: wait for keygen
-# ===============================
-def wait_keygen(base, nodes, timeout=180):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        all_done = True
-        for node_id in nodes:
-            url = f"http://127.0.0.1:{base + node_id - 1}/status"
-            try:
-                r = requests.get(url, timeout=2)
-                st = r.json()
-                if not st.get("keygen_done", False):
-                    all_done = False
-                    break
-            except Exception:
-                all_done = False
-                break
-        if all_done:
-            return True
-        time.sleep(0.5)
-    return False
+def main():
+    binary = C.build_binary()
+    os.makedirs(os.path.join(args.out_dir, "ues"), exist_ok=True)
+    subscribers = build_subscribers(args.n_ues)
+    # credentials are issued first and revoked afterwards (as in operation)
+    sub_path, rev_path = C.write_policy_files(os.path.join(args.out_dir, "policy"), subscribers, [])
 
-print("\nWaiting for all signers to finish keygen...")
-if not wait_keygen(BASE, SIGNERS, timeout=180):
-    print("ERROR: Keygen not completed in time, aborting.")
-    for proc in processes:
-        proc.kill()
-    exit(1)
-print("Keygen completed.\n")
-
-# ===============================
-# 3) Request signing
-# ===============================
-print("Requesting signatures from nodes:", SIGNERS)
-for node_id in SIGNERS:
-    port = BASE + node_id - 1
-    url = f"http://127.0.0.1:{port}/admin/start-sign"
-    payload = {"signers": SIGNERS, "message": MESSAGE_B64}
+    procs, addrs = C.launch_local(N, max(T, 2) if args.mode == "threshold" else 1, BASE, sub_path, rev_path,
+                                  mode=args.mode)
     try:
-        resp = requests.post(url, json=payload)
-        print(f"Node {node_id} response status: {resp.status_code}")
-    except requests.RequestException as e:
-        print(f"Error contacting node {node_id}: {e}")
+        cons = C.Consortium(addrs)
+        cons.wait_up()
+        st = cons.run_dkg()
+        errors = {i: s.get("error") for i, s in st.items() if s.get("error")}
+        if errors:
+            raise SystemExit(f"DKG failed: {errors}")
+        for i, s in sorted(st.items()):
+            append_csv(args.nodes_results, {
+                "tag": args.tag, "mode": args.mode, "n": N, "t": T, "node": i, "phase": "dkg",
+                "dkg_ms": s.get("dkg_ms"), "tx_bytes": s["bytes"]["dkg_tx"], "rx_bytes": s["bytes"]["dkg_rx"],
+                "rss_kb": s.get("rss_kb")})
+        print(f"DKG done: max node-internal time {max((s.get('dkg_ms') or 0) for s in st.values()):.1f} ms")
+        cons.reset_counters()
 
-# ===============================
-# 4) Wait and fetch statuses
-# ===============================
-#time.sleep(3)
+        group_key = None
+        for i in range(args.n_ues):
+            sk = new_holder_key()
+            sid = subscriber_id(i)
+            vc, code, resp, e2e = C.enroll(cons, 1, sk, sid, subscribers)
+            append_csv(args.results, issuance_row("vc", i, 0, code, resp, e2e))
+            if vc is None:
+                raise SystemExit(f"issuance for {sid} failed: {resp}")
+            group_key = resp["group_key"]
+            with open(os.path.join(args.out_dir, "ues", f"ue_{i}.json"), "w") as f:
+                json.dump({"holder_sk": b64(raw_private(sk)), "subscriberId": sid, "vc": vc}, f, indent=2)
 
-for node_id in SIGNERS:
-    port = BASE + node_id - 1
-    try:
-        r = requests.get(f"http://127.0.0.1:{port}/status")
-        print(f"\n--- Node {node_id} status ---")
-        print(json.dumps(r.json(), indent=4))
-    except Exception as e:
-        print(f"Error fetching status for node {node_id}: {e}")
+        # steady-state repetitions on a fresh request each time (UE 0)
+        for rep in range(1, args.reps + 1):
+            _, code, resp, e2e = C.enroll(cons, 1, new_holder_key(), subscriber_id(0), subscribers)
+            append_csv(args.results, issuance_row("vc", 0, rep, code, resp, e2e))
 
-print("\nCheck issuer_output.json for the final aggregated result.")
+        st = cons.status_all()
+        for i, s in sorted(st.items()):
+            append_csv(args.nodes_results, {
+                "tag": args.tag, "mode": args.mode, "n": N, "t": T, "node": i, "phase": "sign",
+                "dkg_ms": s.get("dkg_ms"), "tx_bytes": s["bytes"]["sign_tx"], "rx_bytes": s["bytes"]["sign_rx"],
+                "rss_kb": s.get("rss_kb")})
 
-# End time measurement
-end = time.perf_counter()
-elapsed = end - start
+        C.write_policy_files(os.path.join(args.out_dir, "policy"), subscribers, revoked)
+        status_list, resp, e2e = C.publish_status_list(cons, 1, revoked, args.status_list_size)
+        append_csv(args.results, issuance_row("status_list", "", 0, 200, resp, e2e))
+        with open(os.path.join(args.out_dir, "issuer_output.json"), "w") as f:
+            json.dump({"group_key": group_key, "n": N, "t": T, "mode": args.mode,
+                       "status_list": status_list}, f, indent=2)
+        print(f"Issued {args.n_ues} credential(s) + status list -> {args.out_dir}")
+    finally:
+        C.stop(procs)
 
-try:
-    save_results_csv(N, elapsed)
-finally:
-    # ===============================
-    # 5) Cleanup
-    # ===============================
 
-    for ps in psrecord_procs:
-        try:
-            ps.terminate()
-        except Exception:
-            pass
-
-    time.sleep(2)
-    print("Shutting down all nodes...")
-    for proc in processes:
-        try:
-            proc.send_signal(signal.SIGINT)
-        except Exception:
-            pass
-    time.sleep(1)
-    for proc in processes:
-        proc.terminate()
+if __name__ == "__main__":
+    main()

@@ -3,193 +3,142 @@ This is the repository of the manuscript named _Decentralizing Slice-Specific Au
 
 
 ## Structure
-The repo provides the implementation of an emulated Cloud RAN, in which user equipment (UE) devices authenticate to the core network through a mechanism based on **Self-Sovereign Identity (SSI)**. The subsequent authorization, carried out through an authorization server (AS), allows UEs to obtain access to a network slice. In order to avoid verifiable credentials (VCs) being issued by a _Single Point of Failure and Vulnerability_, we modified the classic SSI paradigm so that a consortium of multiple trusted issuers, through a **threshold signature** protocol, signs and issues the VCs.
+The repo implements an emulated Cloud RAN in which User Equipment (UE) obtains slice-level authorization through
+**Self-Sovereign Identity (SSI)** after primary 5G-AKA authentication. Verifiable Credentials (VCs) are not issued by a
+single authority: a consortium of N issuers jointly signs them with the **FROST** threshold signature scheme
+(RFC 9591, FROST(Ed25519, SHA-512), [ZF FROST](https://github.com/ZcashFoundation/frost) implementation), so that
+at least t issuers must agree before a credential exists, while verifiers check a single standard Ed25519 signature.
 
+### Credential (ATTR)
+The payload threshold-signed by the consortium is the RFC 8785 (JCS) canonical form of:
 
-The VC schema used is represented in the table below.
+| Field | Meaning |
+|---|---|
+| `credentialId` | index of the credential in the consortium-signed status list (revocation) |
+| `holderKey` | Ed25519 public key of the UE wallet: binds the credential to its holder |
+| `subscriberId` | SUPI of the subscriber (e.g. `imsi-001010000000001`) |
+| `plmnId` | PLMN of the subscriber's MNO |
+| `maxPing`, `minThroughputMbps`, `uptimePercentage`, `isolationLevel` | QoS of the subscription |
+| `issuanceDate`, `expirationDate` | validity window (UTC) |
 
-| expirationDate | isolationLevel | maxPing | minThroughputMbps | plmnId | uptimePercentage | 
-|----------------|----------------|---------|-------------------|--------|------------------|
-|                |                |         |                   |        |                  |    
+### Modules
+- `src/tss/frost-node/`: the issuer node (Rust). DKG with proofs of knowledge, encrypted round-2 shares; two-round
+  FROST signing driven by any node acting as coordinator; **issuer-side validation** of every request (proof of
+  possession of the holder key, attributes equal to the issuer's own subscriber records, credential not revoked,
+  validity within policy) before releasing commitments and shares; node-internal timing and per-phase byte
+  counters. `--mode single` is the single-issuer Ed25519 baseline behind the same service. `bench` measures the
+  crypto-only cost (no network).
+- `src/tss/`: orchestration (`consortium.py`, shared by all testbeds), credential encoding (`vc_message.py`),
+  drivers for single host (`issuer.py`), Mininet (`issuer_mininet.py`) and Docker (`issuer_docker.py`).
+- `src/ssi/`: UE (`user.py`, protocol in `ue_client.py`), Network SSI Verifier (`verifier.py`), Authorization
+  Server (`authz_server.py`), inputs generation (`init_json.py`).
+- `src/mininet/`: emulated C-RAN and experiment drivers.
+- `src/experiments/`: experiment and test harnesses (e.g. `e6_security_tests.py`).
+- `formalver/`: ProVerif model of the UE-Verifier exchange.
 
-The `expirationDate` field indicates the validity period of the credential. The `plmnId` field identifies the operator (_Mobile Network Operator_, MNO) with which the UE has a subscription contract. The remaining fields identify the Quality of Service (QoS) attributes guaranteed to the UE by the subscribed plan.
+### Acceptance and decision rules
+The **verifier** accepts a presentation only if: the UE's ephemeral key is signed by the announced holder key and
+reused in every message; the VC carries a valid consortium signature, the expected schema and a valid time window;
+`ATTR.holderKey` equals the key that signed the presentation; the presentation carries this session's nonce and the
+requested slice; and the credential is not revoked in the current consortium-signed status list (fail-closed if the
+list is missing, invalid or expired). It then issues a short-lived JWT bound to the holder key (`sub`), the session
+(`jti`) and the AS (`aud`), embedding the presentation.
 
-The project is composed of the following modules.
-
-- `/src/mininet`: emulates the C-RAN in which the authentication and authorization mechanism has been implemented.
-- `/src/ssi`: provides the SSI mechanism for exchanging and verifying credentials.
-- `/src/tss`: handles the issuance of VCs, signed through a threshold signature protocol.
-
-In turn, the `ssi` module provides the following agents.
-
-- `/src/ssi/user.py`: implements the UE (_holder_ of the SSI paradigm), which provides its own VC to request access to a network resource.
-- `/src/ssi/verifier.py`: implements the _Central Unit_ (CU, i.e. _verifier_ of the SSI paradigm), which identifies the UE based on the credential it provides.
-- `/src/ssi/authz_server.py`: implements the server that, once authentication is complete, handles authorizing access to the requested resources.
-
-
+The **AS** re-verifies the embedded presentation independently (it does not trust the verifier for credential
+validity), rejects replayed `jti`s, applies the slice policy and, if an enforcement point is configured
+(`--enforce_cmd`), returns HTTP 200 only after enforcement succeeded (fail-closed).
 
 ## Setup
 
-A Docker image is available that already contains all the prerequisites (see [Running in Docker](#running-in-docker) - *RECOMMENDED*); alternatively, the project can be run directly on the host by following the instructions below *NOT RECOMMENDED*.
-
-To ensure full compatibility with the `mininet` module, the project must be run on a **native Linux** machine.
-Additionally, the following prerequisites are required:
-
-- `go`
-- `python 3.8` (later versions have compatibility issues with the `mininet` module).
-
+A Docker image with all prerequisites is available (see [Running in Docker](#running-in-docker), *recommended*).
+To run on the host (native Linux), install `cargo` (Rust >= 1.85), `python 3.8` (Mininet compatibility) and, only
+for the n-of-n multisignature comparison, `go`.
 
 ### Instructions for running the project
 
-1. Assign meaningful values to the environment variables defined in the `.env` file. The version provided by the
-repo shows example values.
-
-2. From the project root directory, create a virtual environment.
+1. Set the values in `.env` (example values provided).
+2. Create and activate a virtual environment, then install the dependencies:
 ```
-python3.8 -m venv venv
+python3.8 -m venv venv && source venv/bin/activate && pip install -r requirements.txt
 ```
-
-3. Activate the virtual environment just created.
+3. Build the issuer node (also done automatically on first use):
 ```
-source venv/bin/activate
+cd src/tss/frost-node && cargo build --release
 ```
-
-4. From the project root directory, install the dependencies.
+4. Issue the credentials (from `src/tss`): N issuers, threshold t (default t = N), M UEs, optional revoked indices:
 ```
-pip install -r requirements.txt
+python3 issuer.py --n_signers 5 --min_signers 3 --n_ues 10 --revoked 9
 ```
-
-5. In the `/src/tss` directory, run the issuance of the verifiable credential.
-```
-python3 issuer.py
-```
-
-6. In the `/src/ssi` directory, build the input files for the SSI agents and the AS.
-```
-python3 init_json.py
-```
-
-7. **(Optional)** In the `/src/ssi/input/certs` directory, replace the TLS certificates provided as examples.
-These (`ca.key`, `server.key`, `client.key`, and the corresponding `.crt`/`.csr`) are test certificates/keys
-generated for this prototype only and must not be reused in any other deployment.
-
-
-8. In the `/src/mininet` directory, start the SDN controller.
-```
-./start-ryu.sh
-```
-
-9. In a new terminal, from the project root directory, start (with elevated privileges) the C-RAN.
-The authentication and authorization processes will run automatically, with log files saved in
-`/src/mininet/logs`.
+   Output in `src/tss/issued/` (group key, signed status list, one wallet per UE) and timings in
+   `src/tss/logs/issuance_results.csv` / `issuance_nodes.csv`.
+5. Build the SSI/AS inputs (from `src/ssi`): `python3 init_json.py`
+6. *(Optional)* replace the test TLS certificates in `src/ssi/inputs/certs` (test material only; the server
+   certificate covers `authz`, `ssi-authz`, `authz-server`, `localhost`, `127.0.0.1` and `10.0.1.2`).
+7. Start the SDN controller (`src/mininet/start-ryu.sh`) and, in another terminal, the C-RAN:
 ```
 sudo venv/bin/python3.8 ./src/mininet/net.py
 ```
 
+### Measurement layers
+Issuance is reported at three layers with explicit boundaries, so that the cost of threshold cryptography is
+not confused with orchestration: **(a)** crypto only, in-process (`frost-node/target/release/bench`);
+**(b)** protocol, timed inside the coordinator node (commit round, share round, aggregation) and inside each node
+for the DKG; **(c)** end-to-end service, the round trip of one `POST /issue` as seen by the client. DKG (one-off
+setup) and signing (per credential) are always reported separately; status polling never falls inside a measured
+region. The UE handshake time runs from opening the connection to the verifier to decrypting m6.
 
-### Experiment: impact of inter-issuer latency
-
-To evaluate the effect of network latency between the TSS consortium's issuers on VC issuance time, a dedicated Mininet topology is available (`/src/mininet/net_issuers.py`) that emulates each issuer as an independent network host, connected to a shared switch through a link with configurable latency (an "edge-delay" model: the measured RTT between any two issuers is approximately 4×L, as Mininet's TCLink applies the configured delay symmetrically on both interfaces of each host-switch link). For each combination of number of issuers (`ISSUER_N_LIST`) and latency (`ISSUER_LATENCIES_MS`) defined in the `.env` file, the script starts the FROST protocol's Go nodes on the Mininet hosts and orchestrates the key generation and signing process through `/src/tss/issuer_mininet.py`, saving the execution times in `ISSUER_LATENCY_RESULTS_CSV`.
-
-From the `/src/mininet` directory, with elevated privileges:
+### Experiment: issuance cost, inter-issuer latency and issuer failures
+`src/mininet/net_issuers.py` runs each issuer on its own Mininet host behind a TCLink with one-way delay L (RTT
+between issuers ~4L). For every (L, N, t, f) it runs the DKG, crashes f issuers, then performs `ISSUER_REPS`
+issuances through coordinator node 1, which keeps the first t issuers that commit and retries without signers
+that fail. Configure `ISSUER_N_LIST`, `ISSUER_T_LIST` (`n`, `maj`, `2/3` or integers), `ISSUER_FAIL_LIST` (integers,
+`max` = N - t, `max+1`), `ISSUER_LATENCIES_MS`, `ISSUER_REPS`.
 ```
-sudo venv/bin/python3.8 ./net_issuers.py
+sudo venv/bin/python3.8 ./src/mininet/net_issuers.py
 ```
-
+Crypto-only cost and message sizes: `src/tss/frost-node/target/release/bench --n 5,10,20,40 --t n,maj --reps 10`.
 
 ### Experiment: single-issuer baseline
-
-To quantify the overhead introduced by threshold signing compared to the traditional model (a single issuer, single point of failure), `/src/tss/issuer_baseline.py` is available, which generates a single Ed25519 key pair and signs the VC directly (no threshold protocol, no peer-to-peer communication). The signed message is built with the same function (`vc_message.py`) used by the threshold scheme, for a comparison on the same payload. Since a single Ed25519 signature takes on the order of tens of microseconds (below the resolution/noise of the wall-clock timer), the reported time is an average over multiple repetitions (default 1000, configurable with `--runs`).
-
-From the `/src/tss` directory:
+Same service, same validation, same client path, one Ed25519 key:
 ```
-python3 issuer_baseline.py
-```
-The result is appended to `./logs/baseline_results.csv` with the same schema (`n_signers,latency_ms,time`) as
-the file produced by the latency experiment, so that `plot_latency.py --baseline_csv logs/baseline_results.csv`
-automatically overlays it as a horizontal reference line.
-
-
-### Experiment: scalability under concurrent UEs
-
-A single ZMQ REP socket cannot serve more than one UE session at a time: a second incoming connection
-while the first is still in progress would corrupt the protocol state, as messages from both sessions would
-interleave on the same socket. The Network SSI Verifier therefore uses a ZMQ ROUTER socket
-(`communication.ConcurrentVerifierSocket`) that demultiplexes sessions by identity and handles one per thread
-(`verifier.handle_ue`); similarly, the Authorization Server uses a `ThreadingHTTPServer` with an increased
-backlog, so that each request is handled concurrently rather than serially. This allows measuring the system's actual scalability
-(success rate, throughput, latency) as the number of concurrently authenticating UEs grows, rather than simply
-repeating a single UE's registration.
-
-The `/src/mininet/net_scalability.py` script starts M concurrent Mininet UEs against a single verifier/authz-server
-pair, for each value of M in `SCALABILITY_UE_LIST`, saving the success rate, throughput, and average/p95 latency
-in `SCALABILITY_RESULTS_CSV`.
-
-From the `/src/mininet` directory, with elevated privileges (requires the SDN controller already running):
-```
-sudo venv/bin/python3.8 ./net_scalability.py
-python3 plot_scalability.py --csv logs/scalability_results.csv
+python3 issuer.py --mode single --n_signers 1 --reps 30
 ```
 
-**Methodological note**: all M UEs share the same credential pair (`user_input.json` is generated only once by
-`init_json.py`), so the experiment measures the system's ability to serve concurrent sessions with valid
-credentials, not the heterogeneity of a population of distinct identities.
+### Experiment: concurrent UEs
+`src/mininet/net_scalability.py` launches M concurrent UEs, each presenting **its own** credential
+(run `issuer.py --n_ues` with at least max(M) first), against one verifier with W pre-forked worker processes
+(`VERIFIER_WORKERS_LIST`). Throughput is successful authentications divided by the makespan (first launch to last
+success); UEs that do not finish within `SCALABILITY_WAIT_TIMEOUT` count as failures. Each configuration is
+repeated `SCALABILITY_N_REPEATS` times.
 
-
-### Experiment: real testbed (non-emulated)
-
-The previous experiments run on Mininet, an SDN emulation framework: to verify that the results are not an
-artifact of the emulation (virtual links, forwarding via Open vSwitch), `/docker/run_testbed.sh` deploys each
-component (issuer consortium, Network SSI Verifier, Authorization Server, UE) as **separate Docker containers on
-a real bridge network**, with real independent network namespaces and forwarding via the Linux kernel's
-veth/bridge/iptables, instead of through the Mininet emulator. This is the same kind of containerized deployment
-with which a Cloud RAN's network functions would actually run in production.
-
+### Security tests
+`src/experiments/e6_security_tests.py` runs, locally, the positive and negative scenarios for issuance (invalid
+proof of possession, unknown subscriber, attributes not matching the subscription, compromised coordinator with
+fewer than / exactly t colluding issuers, crashed issuers with t < N and t = N), for the UE-verifier exchange
+(credential swap between enrolled UEs, tampered ATTR, forged issuer signature, revoked credential, replayed
+presentation, altered or missing status list, expired credential, policy denial) and for a compromised verifier
+talking to the AS (fabricated claims, omitted or reused presentation, replayed JWT, wrong audience), plus an
+ablation AS without re-verification. Results in `runs/e6/e6_results.csv`.
 ```
-./docker/run_testbed.sh [N_ISSUER]   # default 3
+venv/bin/python src/experiments/e6_security_tests.py
 ```
 
-The script builds the TSS node (into `node_testbed`, so as not to touch the `node` binary tracked in git), starts
-N issuer containers, orchestrates threshold key generation and signing (`issuer_docker.py`), generates the
-SSI/authz inputs, starts the verifier and authz-server containers, runs a one-shot UE against them and prints the
-relevant logs, then performs full teardown.
+### Experiment: non-emulated testbed (Docker)
+`docker/run_testbed.sh [N] [T] [N_UES] [REPS]` runs issuers, verifier, AS and UEs as separate containers on a
+Docker bridge network, with the same instrumentation; artifacts in `runs/docker_testbed/`. Set `IMAGE=` to choose
+the image and `VERIFIER_WORKERS=` for the verifier.
 
-**Validation result**: the end-to-end time of the SSI handshake alone measured on this real testbed (~11-13ms) is
-substantially lower than the latencies measured for the same mechanism on Mininet (70-210ms, see the latency
-experiment above) — the additional overhead on Mininet is therefore due to the emulator's OVS/tc-netem forwarding
-path, not to the protocol itself.
-
-Building this testbed also surfaced two real bugs, previously masked by the fact that Mininet forcibly kills all
-processes at teardown instead of letting them exit naturally: (1) the RAM monitoring processes
-(`multiprocessing.Process`) were not daemons, causing a deadlock when a process had to terminate on its own; (2)
-in the authorization server's exception handler, the HTTP response body was written before `end_headers()`,
-corrupting the HTTP framing on error. Both have been fixed.
-
-
-### Experiment: real 5G SA testbed (Open5GS + UERANSIM)
-
-In addition to the containerized testbed above (which only validates that the timings are not a Mininet
-artifact), `/docker/5gc_testbed/` documents how to validate the work on a **real, 3GPP-compliant 5G Core and RAN**
-(Open5GS + UERANSIM), providing an evaluation based on a realistic 5G stack rather than only Mininet's SDN
-emulation or generic containers.
-See `/docker/5gc_testbed/README.md` for the complete instructions and `example_ue_registration.md` for evidence of
-a successful end-to-end UE registration, PDU session, and data connectivity.
-
-The 5G Core runs its own native primary authentication (5G-AKA); this project's SSI mechanism has not been
-integrated at the AMF level (which would require modifying third-party Go/C code that we do not maintain), but is
-positioned conceptually as an additional authorization layer for slice access, complementary to 5G-AKA
-authentication rather than a replacement for it.
-
-`/docker/5gc_testbed/measure_overhead.sh` measures the overhead introduced by the SSI mechanism relative to
-native 5G-AKA registration alone (latency, signaling volume, RAM footprint), using protocol-level timestamps (not
-the timing of Docker invocations, which is dominated by container startup noise). Result summarized in
-`overhead_report.md`: SSI authorization adds ~19ms, about 8% more than the ~230ms of native 5G registration.
+### Experiment: 5G SA testbed (Open5GS + UERANSIM)
+`docker/5gc_testbed/` deploys an unmodified Open5GS core and UERANSIM gNB/UE (see its README).
+`measure_overhead.sh` compares native registration + PDU session with the SSI authorization step; the script
+aborts if the authorization step does not succeed. Note: the results in `overhead_report.md` predate the revision
+(single run; the authorization call in that run failed TLS hostname verification) and are being re-measured.
 
 
 ## Running in Docker
 
-The provided Docker image (`Dockerfile`) encapsulates all the prerequisites (Python 3.8, Go, Mininet, Open
-vSwitch) and is used to run both the full C-RAN (`net.py`) and the inter-issuer latency experiment
+The provided Docker image (`Dockerfile`) encapsulates all the prerequisites (Python 3.8, the Rust-built issuer node, Go, Mininet,
+Open vSwitch) and is used to run both the full C-RAN (`net.py`) and the inter-issuer latency experiment
 (`net_issuers.py`).
 
 **Host prerequisites** (cannot be removed by containerizing, because Mininet creates network namespaces and uses
@@ -229,7 +178,7 @@ background).
 
 `SUB_MAX_PING`: value (integer) of `maxPing` to insert into the generated VC
 
-`SUB_MIN_THORUGHPUT_MBPS`: value (integer) of `minThroughputMbps` to insert into the generated VC
+`SUB_MIN_THROUGHPUT_MBPS`: value (integer) of `minThroughputMbps` to insert into the generated VC
 
 `SUB_UPTIME_PERCENTAGE`: value (integer) of `uptimePercentage` to insert into the generated VC
 
@@ -284,6 +233,15 @@ background).
 `ISSUER_LATENCY_RESULTS_CSV`: path of the CSV file where the results of the inter-issuer latency experiment are saved (default `../tss/logs/latency_results.csv`)
 
 
+
+
+`ISSUER_T_LIST`, `ISSUER_FAIL_LIST`, `ISSUER_REPS`: thresholds, crashed issuers and issuances per configuration in `net_issuers.py` (see above)
+
+`VERIFIER_WORKERS`: worker processes of the verifier (default 1); `VERIFIER_WORKERS_LIST`: values swept by `net_scalability.py`
+
+`AUTHZ_ENFORCE_CMD`: command the AS runs on a grant (environment: `SUPI`, `SITE_ID`, `SLICE_ID`, `PLMN_ID`); a non-zero exit turns the grant into a denial
+
+`FROST_NODE_BIN`: path of the issuer node binary (default `src/tss/frost-node/target/release/frost-node`)
 
 
 ## Authors and contacts

@@ -1,87 +1,60 @@
 #!/usr/bin/env python3
+"""Issuer consortium orchestrator for the Docker testbed (docker/run_testbed.sh):
+issuers are containers addressed by name on a Docker bridge network.
+Runs the DKG, measures --reps steady-state issuances (same measurement
+layers as issuer.py / issuer_mininet.py), enrolls --n_ues UEs and
+publishes the status list into --out_dir (consumed by ../ssi/init_json.py).
 """
-Orchestrator for the VC issuance experiment when issuer nodes run as
-separate Docker containers on a real Docker bridge network (see
-docker/run_testbed.sh), addressed by container/service name rather than
-by a Mininet-assigned IP prefix (see issuer_mininet.py) or all on
-127.0.0.1 (see issuer.py).
-
-Communication between containers here crosses the actual Linux kernel
-networking stack (veth pair + bridge + iptables, real TCP/IP), not an
-SDN-emulation framework, which is the point of this variant: it lets the
-timing/volume results be cross-checked against the Mininet-based ones on
-a deployment technology that could genuinely be used in production
-(containerized Cloud RAN network functions), rather than relying solely
-on a research network emulator.
-"""
-import time
-import json
-import requests
-import os
 import argparse
+import json
+import os
+
 from dotenv import load_dotenv
 
-from vc_message import build_message_b64
+import consortium as C
+from vc_message import b64, build_subscribers, new_holder_key, raw_private, subscriber_id
 
 load_dotenv()
+p = argparse.ArgumentParser()
+p.add_argument("--hosts", type=str, required=True, help="comma-separated container names, issuer id order")
+p.add_argument("--min_signers", type=int, default=None)
+p.add_argument("--base_port", type=int, default=int(os.getenv("ISSUER_BASE_PORT", "8000")))
+p.add_argument("--subscribers", type=str, required=True)
+p.add_argument("--revocations", type=str, required=True, help="the issuers' revocation file (bind-mounted)")
+p.add_argument("--n_ues", type=int, default=1)
+p.add_argument("--reps", type=int, default=10)
+p.add_argument("--revoked", type=str, default="")
+p.add_argument("--out_dir", type=str, default="./issued")
+p.add_argument("--results", type=str, default="./logs/issuance_docker_results.csv")
+p.add_argument("--nodes_results", type=str, default="./logs/issuance_docker_nodes.csv")
+args = p.parse_args()
 
-parser = argparse.ArgumentParser(description="Orchestrator for VC issuance over a Docker-network issuer topology")
-parser.add_argument("--hosts", type=str, required=True,
-                     help="Comma-separated container hostnames, in issuer-id order (id 1 first)")
-parser.add_argument("--base_port", type=int, default=int(os.getenv("ISSUER_BASE_PORT", "8000")))
-args = parser.parse_args()
+hosts = args.hosts.split(",")
+n = len(hosts)
+t = args.min_signers or n
+cons = C.Consortium({i: f"{h}:{args.base_port + i - 1}" for i, h in enumerate(hosts, 1)})
+with open(args.subscribers) as f:
+    subscribers = json.load(f)
+fields = {"tag": "docker", "n": n, "t": t, "latency_ms": "", "failed": 0}
 
-HOSTS = args.hosts.split(",")
-N = len(HOSTS)
-SIGNERS = list(range(1, N + 1))
+cons.wait_up()
+C.measure_dkg(cons, args.nodes_results, fields)
+C.measure_issuance(cons, subscribers, args.results, args.nodes_results, fields, reps=args.reps)
 
-MESSAGE_B64 = build_message_b64()
-
-
-def node_url(node_id, path):
-    host = HOSTS[node_id - 1]
-    return f"http://{host}:{args.base_port + node_id - 1}{path}"
-
-
-def wait_keygen(timeout=60):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if all(requests.get(node_url(i, "/status"), timeout=2).json().get("keygen_done", False)
-               for i in SIGNERS):
-            return True
-        time.sleep(0.5)
-    return False
-
-
-def wait_sign(timeout=60):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if all(requests.get(node_url(i, "/status"), timeout=2).json().get("signature_base64")
-               for i in SIGNERS):
-            return True
-        time.sleep(0.2)
-    return False
-
-
-print(f"Waiting for keygen on {N} issuer containers ({HOSTS})...")
-if not wait_keygen():
-    raise SystemExit("ERROR: keygen not completed in time")
-print("Keygen completed.")
-
-start = time.perf_counter()
-for node_id in SIGNERS:
-    payload = {"signers": SIGNERS, "message": MESSAGE_B64}
-    resp = requests.post(node_url(node_id, "/admin/start-sign"), json=payload)
-    print(f"Node {node_id} response status: {resp.status_code}")
-
-if not wait_sign():
-    raise SystemExit("ERROR: signing not completed in time")
-elapsed = time.perf_counter() - start
-
-for node_id in SIGNERS:
-    status = requests.get(node_url(node_id, "/status")).json()
-    print(f"--- Node {node_id} status ---")
-    print(json.dumps(status, indent=4))
-
-print(f"\nSigning completed in {elapsed:.3f}s across {N} Docker-networked issuers.")
-print("Check issuer_output.json for the final aggregated result.")
+os.makedirs(os.path.join(args.out_dir, "ues"), exist_ok=True)
+group_key = None
+for i in range(args.n_ues):
+    sk = new_holder_key()
+    vc, code, resp, _ = C.enroll(cons, 1, sk, subscriber_id(i), subscribers)
+    if vc is None:
+        raise SystemExit(f"enrollment {i} failed: {resp}")
+    group_key = resp["group_key"]
+    with open(os.path.join(args.out_dir, "ues", f"ue_{i}.json"), "w") as f:
+        json.dump({"holder_sk": b64(raw_private(sk)), "subscriberId": subscriber_id(i), "vc": vc}, f, indent=2)
+revoked = [int(x) for x in args.revoked.split(",") if x.strip()]
+with open(args.revocations, "w") as f:  # issuers check the list against their own records
+    json.dump(revoked, f)
+status, _, _ = C.publish_status_list(cons, 1, revoked, 1024)
+with open(os.path.join(args.out_dir, "issuer_output.json"), "w") as f:
+    json.dump({"group_key": group_key, "n": n, "t": t, "status_list": status}, f, indent=2)
+print(f"Docker consortium N={n} t={t}: {args.n_ues} credential(s) and status list -> {args.out_dir}")

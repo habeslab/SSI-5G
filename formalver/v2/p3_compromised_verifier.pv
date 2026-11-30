@@ -1,0 +1,24 @@
+(* P3 - compromised verifier: the attacker holds the verifier's signing key
+   skV and static scalar v and can send arbitrary JWTs to the AS. The AS
+   must still grant only presentations the holder actually made for that
+   slice and nonce (it re-verifies the VP).
+   Run: proverif -lib ssi5g p3_compromised_verifier.pv *)
+
+query x: pkey, a: bitstring, u: bitstring, n: nonce;
+  event(ASGrants(x, a, u, n)) ==> event(UserSendsVP(x, a, u, n)) || event(Corrupt(x)).
+
+process
+  new skI: skey; new skV: skey; new v: scalar;
+  let pkI = pk(skI) in let pkV = pk(skV) in let vG = mul(v, G) in
+  out(c, (pkI, pkV, vG, skV, v));                   (* verifier keys compromised *)
+  (
+    (! new skH: skey; new attrsH: bitstring;
+       let pay = vcpay(attrsH, pk(skH)) in
+       out(c, pk(skH));
+       ! User(skH, attrsH, (pay, sign(pay, skI)), vG, pkV))
+  | (! new skC: skey; new attrsC: bitstring;
+       let payC = vcpay(attrsC, pk(skC)) in
+       event Corrupt(pk(skC));
+       out(c, (skC, attrsC, (payC, sign(payC, skI)))))
+  | (! AS(c, pkV, pkI))
+  )

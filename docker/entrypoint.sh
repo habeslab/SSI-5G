@@ -4,6 +4,10 @@
 # this never ran) and then hands off control to the requested command.
 set -e
 
+# OVS is only needed by Mininet, which requires root; containers of the
+# Docker/5G testbeds run as the invoking (non-root) user and skip it.
+if [ "$(id -u)" -eq 0 ]; then
+
 mkdir -p /var/run/openvswitch
 
 if [ ! -S /var/run/openvswitch/db.sock ]; then
@@ -19,6 +23,8 @@ fi
 
 if ! pgrep -x ovs-vswitchd > /dev/null; then
     ovs-vswitchd --pidfile --detach
+fi
+
 fi
 
 # Activate the project virtualenv for any interactive/child process.

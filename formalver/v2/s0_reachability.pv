@@ -1,0 +1,20 @@
+(* S0 - sanity: the events used by the queries are reachable by honest runs
+   (each query below is expected to be FALSE, i.e. ProVerif exhibits a trace
+   reaching the event), so the authentication results are not vacuous.
+   Run: proverif -lib ssi5g s0_reachability.pv *)
+query x: pkey, a: bitstring, u: bitstring, n: nonce; event(VerifierAccepts(x, a, u, n)).
+query x: pkey, n: nonce, t: bitstring; event(UserReceivesToken(x, n, t)).
+query x: pkey, a: bitstring, u: bitstring, n: nonce; event(ASGrants(x, a, u, n)).
+
+process
+  new skI: skey; new skV: skey; new v: scalar;
+  let pkI = pk(skI) in let pkV = pk(skV) in let vG = mul(v, G) in
+  out(c, (pkI, pkV, vG));
+  (
+    (! new skH: skey; new attrsH: bitstring;
+       let pay = vcpay(attrsH, pk(skH)) in
+       out(c, pk(skH));
+       ! User(skH, attrsH, (pay, sign(pay, skI)), vG, pkV))
+  | (! Verifier(v, skV, pkI))
+  | (! AS(cVA, pkV, pkI))
+  )
